@@ -244,6 +244,16 @@
 !                 during the full 24 hours as they seek to minimize predator contact, leading them to feed at generally
 !                 low concentrations that maintain the hungry state.
 !
+! PJW 02/12/2026: Changed zooplankton feeding flux formulation from Holling II to Holling III. This was done to
+!                 prevent 'overgrazing' of diatom populations leading to no silicate drawdown in summer, which
+!                 seemed inconsistent with observations in the Nordic Seas.
+!                 We also added a Holling III factor for the visual predation mortality, with the half saturation
+!                 constant KmvZl as a new parameter (to recover previous behaviour, set this to a low value),
+!                 aiming to improve realism of this mortality flux.
+!
+! PJW 03/12/2026: Added intermediary variables (fla2, normZs, etc.) to avoid powers and potential repeat calculations.
+!                 Fixed bug: etZl was previously not calculated in diapause, but is needed for excretion.
+!
 !
 !References (short form)
 !
@@ -344,7 +354,7 @@
       real(rk) :: prefZlPs, prefZlPl, prefZlZs, prefZlZl, prefZlD, RgZl, q10Zl
       real(rk) :: fGslpZlPs, fGslpZlPl, fGslpZlZs, fGslpZlZl, fGslpZlD
       real(rk) :: gammaZlP, gammaZlD, fregesZl, excZl, fAexcZl, fexcdomZl
-      real(rk) :: mZl, mvZl, KE0mvZl, q10mZl, frmortZl
+      real(rk) :: mZl, mvZl, KmvZl, KE0mvZl, q10mZl, frmortZl
       real(rk) :: eta_PQ, eta_O2resp, eta_denit, eta_SO4resp, eta_nitrif
       real(rk) :: nitrifmax, aTnitrif, KO2nitrif, aE0nitrif, bE0nitrif
       real(rk) :: reminD, dissO
@@ -524,7 +534,8 @@
    call self%get_parameter( self%fexcdomZl,'fexcdomZl',  '-',          'Zl fraction of excreted/respired matter that is dom', default=0.0_rk)
    call self%get_parameter( self%mZl,     'mZl',         '1/day',      'Zl basal mortality rate',         default=0.10_rk,  scale_factor=1.0_rk/sedy0)
    call self%get_parameter( self%mvZl,    'mvZl',        '1/day',      'Zl mortality due to visual predation', default=0.0_rk,  scale_factor=1.0_rk/sedy0)
-   call self%get_parameter( self%KE0mvZl, 'KE0mvZl',     'W/m2',       'Half-saturation PAR for Zl visual predation mortality', default=2.2_rk)
+   call self%get_parameter( self%KmvZl,   'KmvZl',       'mgC/m3',     'Half-saturation Zl biomass for Zl visual predation mortality', default=10.0_rk)
+   call self%get_parameter( self%KE0mvZl, 'KE0mvZl',     'W/m2',       'Half-saturation PAR for Zl visual predation mortality', default=1.0_rk)
    call self%get_parameter( self%q10mZl,  'q10mZl',      '-',          'Q_10 temperature coefficient for Zl mortality', default=1.0_rk)
    call self%get_parameter( self%frmortZl,'frmortZl',    '-',          'dissolved fraction of Zl mortality', default=0.4_rk)
    call self%get_parameter( self%minpreyZl,'minpreyZl',  'mg C/m^2',   'Zl food threshold for overwintering state', default=0.0_rk)
@@ -785,13 +796,14 @@ end subroutine initialize
    real(rk) :: muPsc,muPlc,ChlCPs,ChlCPl,ProdPs,ProdPl,Prod
    real(rk) :: NutfacmPs,NutfacmPl
    real(rk) :: mort1Ps,mort1Pl,mort2Ps,mort2Pl,mortPs,mortPl
-   real(rk) :: Fs,etZs,ZsonPs,ZsonPl,ZsonZs,ZsonD
-   real(rk) :: Fl,etZl,fG,ZlonPs,ZlonPl,ZlonZs,ZlonZl,ZlonD
+   real(rk) :: fla2,dia2,mic2,mes2,det2
+   real(rk) :: etZs,Fs,normZs,ZsonPs,ZsonPl,ZsonZs,ZsonD
+   real(rk) :: etZl,Fl,normZl,fG,ZlonPs,ZlonPl,ZlonZs,ZlonZl,ZlonD
    real(rk) :: f_O2pos,f_O2resp,f_denit,f_SO4resp
    real(rk) :: egesZs,excrZs,etmZs,mortZs,prodZs
    real(rk) :: inZlPs,inZlPl,inZlZs,inZlZl,inZlPZ,inZlD
-   real(rk) :: egesZl,excrZl,etmZl,mZlt,mortZl,prodZl
-   real(rk) :: dxxt,dxxdom,slpdom,excrt,excrdom,excrmin
+   real(rk) :: egesZl,excrZl,etmZl,mvZlc,mortZl,prodZl
+   real(rk) :: dxxt,dxxdom,temp2,slpdom,excrt,excrdom,excrmin
    real(rk) :: sil_eq,u_opal,ndissO,dissO
    real(rk) :: calc_Ps,RainR,om_cal,t,calc,diss
    real(rk) :: rhs,rhs_nit,rhs_amm,rhs_pho,rhs_cal,rhs_oxy
@@ -910,20 +922,30 @@ end subroutine initialize
    mortPs  = mort1Ps + mort2Ps
    mortPl  = mort1Pl + mort2Pl
 
+   ! squared intermediary variables for repeated use in grazing/feeding fluxes
+   fla2 = fla*fla
+   dia2 = dia*dia
+   mic2 = microzoo*microzoo
+   det2 = det*det
+
    ! microzooplankton grazing/feeding fluxes
-   Fs = self%prefZsPs*fla + self%prefZsPl*dia + self%prefZsZs*microzoo + self%prefZsD*det
    etZs = self%q10Zs**((temp-10._rk)/10._rk)
-   ZsonPs = fla_loss * self%GrZsPs * etZs * self%prefZsPs * fla/(self%RgZs + Fs) * microzoo
-   ZsonPl = dia_loss * self%GrZsPl * etZs * self%prefZsPl * dia/(self%RgZs + Fs) * microzoo
-   ZsonZs = mic_loss * self%GrZsZs * etZs * self%prefZsZs * microzoo/(self%RgZs + Fs) * microzoo
-   ZsonD  =            self%GrZsD  * etZs * self%prefZsD  * det/(self%RgZs + Fs)  * microzoo
+   Fs = self%prefZsPs*fla2 + self%prefZsPl*dia2 + self%prefZsZs*mic2 + self%prefZsD*det2
+   normZs = 1._rk / (self%RgZs*self%RgZs + Fs)
+
+   ZsonPs = fla_loss * self%GrZsPs * etZs * self%prefZsPs * fla2 * normZs * microzoo
+   ZsonPl = dia_loss * self%GrZsPl * etZs * self%prefZsPl * dia2 * normZs * microzoo
+   ZsonZs = mic_loss * self%GrZsZs * etZs * self%prefZsZs * mic2 * normZs * microzoo
+   ZsonD  =            self%GrZsD  * etZs * self%prefZsD  * det2 * normZs * microzoo
 
    ! mesozooplankton grazing/feeding fluxes
+   etZl = self%q10Zl**((temp-10._rk)/10._rk)
    if (intpreyZl >= self%minpreyZl) then
      ! Enough prey available - not overwintering
-     Fl = self%prefZlPs*fla + self%prefZlPl*dia + self%prefZlZs*microzoo + self%prefZlZl*mesozoo &
-         + self%prefZlD*det
-     etZl = self%q10Zl**((temp-10._rk)/10._rk)
+     mes2 = mesozoo*mesozoo
+     Fl = self%prefZlPs*fla2 + self%prefZlPl*dia2 + self%prefZlZs*mic2 + self%prefZlZl*mes2 &
+         + self%prefZlD*det2
+     normZl = 1._rk / (self%RgZl*self%RgZl + Fl)
 
      ! Calculate enhancement factor for maximum grazing rates due to starvation-hunger response (PJW, 20/11/2026)
      if ((1._rk-D).gt.self%tauGrelax) then
@@ -932,11 +954,11 @@ end subroutine initialize
        fG = 1._rk + self%dfGpd_starved*D * (2._rk - (1._rk-D)/self%tauGrelax)/2._rk !1 + (trapezium integration segment)/nightlength
      endif
 
-     ZlonPs = fla_loss * self%GrZlPs * etZl * fG * self%prefZlPs * fla/(self%RgZl + Fl) * mesozoo
-     ZlonPl = dia_loss * self%GrZlPl * etZl * fG * self%prefZlPl * dia/(self%RgZl + Fl) * mesozoo
-     ZlonZs = mic_loss * self%GrZlZs * etZl * fG * self%prefZlZs * microzoo/(self%RgZl + Fl) * mesozoo
-     ZlonZl = mes_loss * self%GrZlZl * etZl * fG * self%prefZlZl * mesozoo/(self%RgZl + Fl) * mesozoo
-     ZlonD  =            self%GrZlD  * etZl * fG * self%prefZlD  * det/(self%RgZl + Fl)  * mesozoo
+     ZlonPs = fla_loss * self%GrZlPs * etZl * fG * self%prefZlPs * fla2 * normZl * mesozoo
+     ZlonPl = dia_loss * self%GrZlPl * etZl * fG * self%prefZlPl * dia2 * normZl * mesozoo
+     ZlonZs = mic_loss * self%GrZlZs * etZl * fG * self%prefZlZs * mic2 * normZl * mesozoo
+     ZlonZl = mes_loss * self%GrZlZl * etZl * fG * self%prefZlZl * mes2 * normZl * mesozoo
+     ZlonD  =            self%GrZlD  * etZl * fG * self%prefZlD  * det2 * normZl * mesozoo
    else
      ZlonPs = 0.0_rk
      ZlonPl = 0.0_rk
@@ -997,8 +1019,8 @@ end subroutine initialize
      excrZl   = self%excZl*etZl*mes_loss * mesozoo &                !basal excretion/respiration
                + self%fAexcZl*(self%gammaZlP*inZlPZ &               !activity excretion/respiration as fraction of absorbed
                +               self%gammaZlD*inZlD)                 ! -> DOM,DIC/NUT
-     mZlt     = self%mZl + self%mvZl*E0c/(self%KE0mvZl+E0c)         !total mortality rate inc. visual predation
-     mortZl   = mZlt*etmZl*mes_loss * mesozoo
+     mvZlc    = self%mvZl * mes2/(self%KmvZl*self%KmvZl+mes2) * E0c/(self%KE0mvZl+E0c) !visual predation mortality rate (T=10 degC)
+     mortZl   = (self%mZl + mvZlc)*etmZl*mes_loss * mesozoo         !total mortality (basal + visual predation)
    else
      excrZl   = self%excwZl*etZl*mes_loss * mesozoo                 !overwintering excretion/respiration
      mortZl   = self%mwZl*etmZl*mes_loss * mesozoo                  !overwintering mortality
@@ -1012,7 +1034,8 @@ end subroutine initialize
              + self%frmort2Ps*mort2Ps + self%frmort2Pl*mort2Pl &
              + self%frmortZs*mortZs + self%frmortZl*mortZl &
              + self%fregesZs*egesZs + self%fregesZl*egesZl
-   frem     = self%reminD * (1._rk+20._rk*(temp**2/(13._rk**2+temp**2)))
+   temp2    = temp*temp
+   frem     = self%reminD * (1._rk+20._rk*(temp2/(169._rk+temp2)))
    remdet   = frem * det
    _ADD_SOURCE_(self%id_det, (dxxt-dxxdom) - ZsonD - ZlonD - remdet)
 
